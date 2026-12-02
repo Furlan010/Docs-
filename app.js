@@ -1,4 +1,174 @@
-const STORAGE_KEY = 'oriondocs_state_v1';
+window.ORION_SUPABASE_CONFIG = {
+  url: "https://eeplmisryfzwpaicocse.supabase.co",
+  anonKey: "sb_publishable_pkyAafZnwOvk5gnNQ1EeBw_8dsvfQKs"
+};
+/* ORIONDOCS — autenticação e persistência Supabase (com RLS no servidor). */
+(() => {
+  const cfg = window.ORION_SUPABASE_CONFIG || {};
+  const configured = cfg.url?.startsWith('https://') && cfg.anonKey && !cfg.anonKey.includes('COLE_AQUI');
+  const client = configured && window.supabase
+    ? window.supabase.createClient(cfg.url, cfg.anonKey)
+    : null;
+  let currentUser = null;
+  let currentRole = 'user';
+
+  const status = (message, error = false) => {
+    const el = document.getElementById('auth-message');
+    if (el) { el.textContent = message; el.dataset.error = error ? 'true' : 'false'; }
+  };
+  const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+  async function refreshSession() {
+    if (!client) return;
+    const { data } = await client.auth.getSession();
+    currentUser = data.session?.user || null;
+    if (currentUser) {
+      const { data: profile } = await client.from('profiles').select('full_name, role').eq('id', currentUser.id).maybeSingle();
+      currentRole = profile?.role || 'user';
+      const name = profile?.full_name || currentUser.email?.split('@')[0] || 'cliente';
+      const nameEl = document.getElementById('user-display-name');
+      if (nameEl) nameEl.textContent = `${name}.`;
+      const accountName = document.querySelector('.account-name-row h2');
+      if (accountName) accountName.textContent = name;
+      const adminNav = document.getElementById('admin-nav-item');
+      if (adminNav) adminNav.hidden = currentRole !== 'owner';
+      const userEmail = document.getElementById('account-user-email');
+      if (userEmail) userEmail.textContent = currentUser.email || '';
+      const { data: docs } = await client.from('documents').select('id, title, document_type, form_data, status, created_at').eq('user_id', currentUser.id).order('created_at', { ascending: false });
+      window.setCloudDocuments?.((docs || []).map(d => ({
+        id: d.id, time: new Date(d.created_at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+        status: 'previa', category: d.document_type, title: d.title,
+        holder: d.form_data?.holder || '', subtitle: d.form_data?.subtitle || '',
+        description: d.form_data?.description || '', protocol: String(d.id).slice(0, 12).toUpperCase()
+      })));
+    } else {
+      window.clearUserDocuments?.();
+    }
+  }
+
+  async function signUp(event) {
+    event.preventDefault();
+    if (!client) return status('Configure a URL e a chave pública do Supabase em js/supabase-config.js antes de ativar o cadastro.', true);
+    const name = document.getElementById('auth-name').value.trim();
+    const email = document.getElementById('auth-email-create').value.trim();
+    const password = document.getElementById('auth-password-create').value;
+    if (password.length < 10) return status('Use uma senha com pelo menos 10 caracteres.', true);
+    const { error } = await client.auth.signUp({ email, password, options: { data: { full_name: name } } });
+    if (error) return status(error.message, true);
+    status('Cadastro enviado. Confira seu e-mail para confirmar a conta.');
+  }
+
+  async function signIn(event) {
+    event.preventDefault();
+    if (!client) return status('O backend ainda não está configurado. Consulte o arquivo SETUP.md.', true);
+    const email = document.getElementById('auth-email').value.trim();
+    const password = document.getElementById('auth-password').value;
+    const { error } = await client.auth.signInWithPassword({ email, password });
+    if (error) return status(error.message, true);
+    await refreshSession();
+    closeModal('modal-auth');
+    enterDashboard();
+    status('');
+  }
+
+  async function saveDocument(doc) {
+    if (!client || !currentUser) return { localOnly: true };
+    const { error } = await client.from('documents').insert({
+      user_id: currentUser.id,
+      title: doc.title,
+      document_type: doc.category,
+      form_data: { holder: doc.holder, subtitle: doc.subtitle, description: doc.description },
+      status: 'preview'
+    });
+    if (error) { console.error(error); return { error }; }
+    return { ok: true };
+  }
+
+  async function loadAdminData() {
+    if (currentUser?.id === 'demo-owner' && currentRole === 'owner') {
+      const users = [
+        { full_name: 'Mariana Costa', email: 'mariana@email.com', role: 'user' },
+        { full_name: 'Lucas Almeida', email: 'lucas@email.com', role: 'user' },
+        { full_name: 'Beatriz Souza', email: 'beatriz@email.com', role: 'user' },
+        { full_name: 'Rafael Mendes', email: 'rafael@email.com', role: 'user' }
+      ];
+      const docs = [
+        { title: 'Currículo profissional', document_type: 'Currículo', status: 'Prévia', created_at: new Date().toISOString(), form_data: { nome: 'Mariana Costa', área: 'Design gráfico' } },
+        { title: 'Proposta comercial', document_type: 'Proposta', status: 'Aguardando revisão', created_at: new Date(Date.now()-3600000).toISOString(), form_data: { empresa: 'Almeida Studio', contato: 'Lucas Almeida' } },
+        { title: 'Relatório personalizado', document_type: 'Relatório', status: 'Concluído', created_at: new Date(Date.now()-86400000).toISOString(), form_data: { responsável: 'Beatriz Souza', projeto: 'Relatório mensal' } }
+      ];
+      const usersEl = document.getElementById('admin-users-list');
+      const docsEl = document.getElementById('admin-documents-list');
+      if (usersEl) usersEl.innerHTML = users.map(u => `<div class="admin-row"><strong>${escapeHtml(u.full_name)}</strong><span>${escapeHtml(u.email)}</span><small>${escapeHtml(u.role)}</small></div>`).join('');
+      if (docsEl) docsEl.innerHTML = docs.map(d => `<div class="admin-row"><strong>${escapeHtml(d.title)}</strong><span>${escapeHtml(d.document_type)}</span><small>${escapeHtml(d.status)} · ${new Date(d.created_at).toLocaleString('pt-BR')}</small><p>${escapeHtml(JSON.stringify(d.form_data))}</p></div>`).join('');
+      document.getElementById('admin-users-count').textContent = users.length;
+      document.getElementById('admin-docs-count').textContent = docs.length;
+      return;
+    }
+    if (!client || !currentUser || currentRole !== 'owner') {
+      showToast('Acesso restrito ao proprietário.'); return;
+    }
+    const [usersRes, docsRes] = await Promise.all([
+      client.rpc('owner_user_directory'),
+      client.from('documents').select('id, title, document_type, status, created_at, user_id, form_data').order('created_at', { ascending: false }).limit(100)
+    ]);
+    if (usersRes.error || docsRes.error) { showToast('Não foi possível carregar os dados administrativos.'); return; }
+    const users = usersRes.data || [], docs = docsRes.data || [];
+    const usersEl = document.getElementById('admin-users-list');
+    const docsEl = document.getElementById('admin-documents-list');
+    if (usersEl) usersEl.innerHTML = users.map(u => `<div class="admin-row"><strong>${escapeHtml(u.full_name || 'Sem nome')}</strong><span>${escapeHtml(u.email || u.id.slice(0,8))}</span><small>${escapeHtml(u.role)}</small></div>`).join('') || '<p>Nenhum usuário.</p>';
+    if (docsEl) docsEl.innerHTML = docs.map(d => `<div class="admin-row"><strong>${escapeHtml(d.title)}</strong><span>${escapeHtml(d.document_type)}</span><small>${escapeHtml(d.status)} · ${new Date(d.created_at).toLocaleString('pt-BR')}</small><p>${escapeHtml(JSON.stringify(d.form_data || {}))}</p></div>`).join('') || '<p>Nenhum formulário recebido.</p>';
+    const usersCount = document.getElementById('admin-users-count');
+    const docsCount = document.getElementById('admin-docs-count');
+    if (usersCount) usersCount.textContent = users.length;
+    if (docsCount) docsCount.textContent = docs.length;
+  }
+
+  async function signOut() {
+    if (client) await client.auth.signOut();
+    currentUser = null; currentRole = 'user';
+    window.clearUserDocuments?.();
+    const adminNav = document.getElementById('admin-nav-item');
+    if (adminNav) adminNav.hidden = true;
+    switchView('landing');
+    showToast('Você saiu da sua conta.');
+  }
+
+  function demoOwner() {
+    currentUser = { id: 'demo-owner', email: 'owner@oriondocs.demo' };
+    currentRole = 'owner';
+    const adminNav = document.getElementById('admin-nav-item');
+    if (adminNav) adminNav.hidden = false;
+    const userEmail = document.getElementById('account-user-email');
+    if (userEmail) userEmail.textContent = currentUser.email;
+    const nameEl = document.getElementById('user-display-name');
+    if (nameEl) nameEl.textContent = 'Proprietário.';
+    closeModal('modal-auth');
+    enterDashboard();
+    switchTab('admin');
+    loadAdminData();
+    showToast('Modo de demonstração OWNER ativado.');
+  }
+
+  window.orionAuth = {
+    configured: !!client,
+    get user() { return currentUser; },
+    get role() { return currentRole; },
+    signUp, signIn, signOut, refreshSession, saveDocument, loadAdminData, demoOwner,
+    openAuth() { openModal('modal-auth'); }
+  };
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('signup-form')?.addEventListener('submit', signUp);
+    document.getElementById('login-form')?.addEventListener('submit', signIn);
+    refreshSession();
+  });
+})();
+
+  
+
+/* ===== APLICAÇÃO ORIONDOCS ===== */
+
+const STORAGE_KEY = 'oriondocs_state_v2';
 
 const defaultState = {
   credits: 0,
@@ -13,37 +183,25 @@ let state = loadState();
 function loadState() {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    return saved ? { ...defaultState, currentFilter: JSON.parse(saved).currentFilter || 'all' } : { ...defaultState };
+    return saved ? { ...defaultState, ...JSON.parse(saved) } : { ...defaultState };
   } catch (e) {
     return { ...defaultState };
   }
 }
 
 function saveState() {
+  if (window.orionAuth?.configured && window.orionAuth.user) return; // dados autenticados são persistidos no Supabase
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({currentFilter:state.currentFilter}));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch (e) {
     // Ignore storage quota issues
   }
 }
 
-
-/* Supabase Auth */
-let currentUser=null,currentProfile=null,authMode='login';
-const supabaseClient=window.supabase.createClient(ORION_SUPABASE_URL,ORION_SUPABASE_PUBLISHABLE_KEY);
-function openAuthModal(mode='login'){authMode=mode;renderAuthMode();openModal('modal-auth');}
-function toggleAuthMode(){authMode=authMode==='login'?'signup':'login';renderAuthMode();}
-function renderAuthMode(){const s=authMode==='signup';document.getElementById('auth-title').textContent=s?'Criar conta':'Entrar no ORIONDOCS';document.getElementById('auth-description').textContent=s?'Cadastre-se para salvar seus rascunhos.':'Acesse sua conta.';document.getElementById('auth-name-wrap').style.display=s?'flex':'none';document.getElementById('auth-password').autocomplete=s?'new-password':'current-password';document.getElementById('auth-submit').textContent=s?'Criar minha conta':'Entrar';document.getElementById('auth-toggle').textContent=s?'Já tenho uma conta':'Criar uma conta';}
-async function handleAuthSubmit(e){e.preventDefault();const email=document.getElementById('auth-email').value.trim().toLowerCase(),password=document.getElementById('auth-password').value,name=document.getElementById('auth-name').value.trim(),btn=document.getElementById('auth-submit');btn.disabled=true;try{if(authMode==='signup'){const {data,error}=await supabaseClient.auth.signUp({email,password,options:{data:{display_name:name}}});if(error)throw error;if(!data.session){showToast('Conta criada. Confirme o e-mail para entrar.');closeModal('modal-auth');return;}currentUser=data.user;}else{const {data,error}=await supabaseClient.auth.signInWithPassword({email,password});if(error)throw error;currentUser=data.user;}await loadCurrentProfile();await loadUserDocuments();closeModal('modal-auth');switchView('app');showToast('Conta conectada.');}catch(err){const m=String(err?.message||'').toLowerCase();showToast(m.includes('invalid login')?'E-mail ou senha incorretos.':'Não foi possível concluir. Confira os dados.');}finally{btn.disabled=false;}}
-async function loadCurrentProfile(){if(!currentUser)return;const {data,error}=await supabaseClient.from('profiles').select('id,display_name,role').eq('id',currentUser.id).single();if(error)throw error;currentProfile=data;const n=document.getElementById('signed-in-email');if(n)n.textContent=currentUser.email||'Conta conectada';}
-async function signOut(){const {error}=await supabaseClient.auth.signOut();if(error){showToast('Falha ao sair.');return;}currentUser=null;currentProfile=null;state.documents=[];switchView('landing');showToast('Você saiu da conta.');}
-async function loadUserDocuments(){if(!currentUser)return;const {data,error}=await supabaseClient.from('forms').select('id,form_type,title,payload,status,created_at').eq('user_id',currentUser.id).order('created_at',{ascending:false});if(error)throw error;state.documents=(data||[]).map(r=>({id:r.id,time:new Date(r.created_at).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}),status:'previa',category:r.form_type==='proposta'?'diploma':r.form_type==='relatorio'?'saude':'cnh',title:r.title,holder:r.payload?.holder||'',cpf:r.payload?.details||'',protocol:r.id.slice(0,8)}));updateMetrics();renderDocuments();}
-document.addEventListener('DOMContentLoaded',async()=>{const {data}=await supabaseClient.auth.getSession();currentUser=data.session?.user||null;if(currentUser){try{await loadCurrentProfile();await loadUserDocuments();}catch(e){showToast('Não foi possível carregar a conta.');}}supabaseClient.auth.onAuthStateChange(async(_e,s)=>{currentUser=s?.user||null;if(currentUser){try{await loadCurrentProfile();await loadUserDocuments();}catch(e){console.error('Erro ao carregar conta.');}}else{currentProfile=null;state.documents=[];}});});
-
 /* =========================================================
    VIEW & TAB NAVIGATION
 ========================================================= */
-function switchView(viewName) { if(viewName==='app'&&!currentUser){openAuthModal('login');return;}
+function switchView(viewName) {
   document.querySelectorAll('.view-container').forEach(v => v.classList.remove('active'));
   const target = document.getElementById(`view-${viewName}`);
   if (target) target.classList.add('active');
@@ -56,17 +214,19 @@ function enterDashboard() {
 }
 
 function enterDashboardWithCategory(cat) {
+  if (window.orionAuth?.configured && !window.orionAuth.user) { window.orionAuth.openAuth(); return; }
   switchView('app');
   switchTab('inicio');
   const map = {
-    'Currículo': 'CURRÍCULO PROFISSIONAL',
-    'Propostas': 'PROPOSTA COMERCIAL',
-    'Saúde': 'RELATÓRIO PESSOAL'
+    'Currículos': 'Currículo profissional',
+    'Certificados': 'Certificado personalizado',
+    'Propostas': 'Proposta comercial'
   };
-  openCreateModal(map[cat] || 'CURRÍCULO PROFISSIONAL');
+  openCreateModal(map[cat] || 'Currículo profissional');
 }
 
 function switchTab(tabName) {
+  if (tabName === 'admin' && window.orionAuth?.role !== 'owner') { showToast('Área exclusiva do proprietário.'); return; }
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   const panel = document.getElementById(`tab-${tabName}`);
   if (panel) panel.classList.add('active');
@@ -159,12 +319,6 @@ function getCategoryIconSvg(category) {
   </svg>`;
 }
 
-function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, ch => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[ch]));
-}
-
 function renderDocuments() {
   const container = document.getElementById('documents-list');
   const query = (document.getElementById('search-docs-input')?.value || '').toLowerCase().trim();
@@ -175,7 +329,7 @@ function renderDocuments() {
       !query ||
       doc.title.toLowerCase().includes(query) ||
       doc.holder.toLowerCase().includes(query) ||
-      doc.cpf.toLowerCase().includes(query);
+      (doc.subtitle || '').toLowerCase().includes(query);
     return matchesFilter && matchesQuery;
   });
 
@@ -193,15 +347,15 @@ function renderDocuments() {
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
             </svg>
-            <span class="doc-time">${escapeHtml(doc.time)}</span>
-            <span class="status-badge ${doc.status}">${doc.status === 'final' ? 'FINAL' : 'PRÉVIA'}</span>
+            <span class="doc-time">${doc.time}</span>
+            <span class="status-badge ${doc.status}">${doc.status === 'final' ? 'ARQUIVO' : 'PRÉVIA'}</span>
           </div>
 
           <div class="doc-info-col">
             <div class="doc-type-icon">${getCategoryIconSvg(doc.category)}</div>
             <div>
-              <h3 class="doc-title">${escapeHtml(doc.title)}</h3>
-              <p class="doc-subtitle">${escapeHtml(doc.holder)} • ${escapeHtml(doc.cpf)}</p>
+              <h3 class="doc-title">${doc.title}</h3>
+              <p class="doc-subtitle">${doc.holder} • ${doc.subtitle || ''}</p>
             </div>
           </div>
         </div>
@@ -228,9 +382,9 @@ function renderDocuments() {
         </div>
 
         <div id="details-${doc.id}" class="doc-details-drawer">
-          <strong>Protocolo:</strong> <span class="mono-text">${escapeHtml(doc.protocol)}</span><br/>
-          <strong>Resolução:</strong> 300 DPI Alta Definição • Prévia ilustrativa<br/>
-          <strong>Status:</strong> ${doc.status === 'final' ? 'Finalizado e liberado' : 'Aguardando finalização (1 crédito)'}
+          <strong>Protocolo:</strong> <span class="mono-text">${doc.protocol}</span><br/>
+          <strong>Tipo:</strong> Documento personalizado • sem validação oficial<br/>
+          <strong>Status:</strong> ${'Prévia disponível para exportação em PDF'}
         </div>
       </article>
     `
@@ -238,20 +392,79 @@ function renderDocuments() {
     .join('');
 }
 
+// Recebe a coleção autenticada carregada pelo backend Supabase.
+window.setCloudDocuments = function(rows) {
+  state.documents = rows;
+  updateMetrics();
+  renderDocuments();
+};
+window.clearUserDocuments = function() {
+  state.documents = [];
+  try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+  updateMetrics();
+  renderDocuments();
+};
+
 /* =========================================================
    DOCUMENT ACTIONS
 ========================================================= */
-function openCreateModal(presetTitle) { if(!currentUser){openAuthModal('login');return;}
+function openCreateModal(presetTitle) {
+  if (window.orionAuth?.configured && !window.orionAuth.user) { window.orionAuth.openAuth(); return; }
   if (presetTitle) {
     document.getElementById('doc-template-select').value = presetTitle;
   }
   openModal('modal-create');
 }
 
+function handleCreateDocument(e) {
+  e.preventDefault();
+  const title = document.getElementById('doc-template-select').value;
+  const holder = document.getElementById('doc-holder-input').value.trim().toUpperCase();
+  const subtitle = document.getElementById('doc-reference-input').value.trim();
+  const description = document.getElementById('doc-description-input')?.value.trim() || '';
 
-async function handleCreateDocument(e){e.preventDefault();if(!currentUser){openAuthModal('login');return;}const title=document.getElementById('doc-template-select').value,holder=document.getElementById('doc-holder-input').value.trim(),details=document.getElementById('doc-cpf-input').value.trim(),formType=title.includes('PROPOSTA')?'proposta':title.includes('RELATÓRIO')?'relatorio':'curriculo',btn=e.target.querySelector('button[type="submit"]');btn.disabled=true;try{const {error}=await supabaseClient.from('forms').insert({user_id:currentUser.id,form_type:formType,title,payload:{holder,details}});if(error)throw error;await loadUserDocuments();closeModal('modal-create');switchTab('arquivos');showToast('Rascunho salvo na sua conta.');e.target.reset();}catch(err){showToast('Não foi possível salvar o rascunho.');}finally{btn.disabled=false;}}
+  if (state.freePreviews <= 0 && state.credits <= 0) {
+    closeModal('modal-create');
+    openModal('modal-recharge');
+    showToast('Sem prévias grátis hoje. Recarregue para continuar.');
+    return;
+  }
 
-function finalizeDoc(id){showToast('A emissão final depende da integração de pagamento e geração autorizada.');}
+  if (state.freePreviews > 0) {
+    state.freePreviews -= 1;
+  }
+
+  const now = new Date();
+  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const category = title.toLowerCase().includes('certificado') ? 'certificado' : title.toLowerCase().includes('proposta') ? 'proposta' : 'curriculo';
+
+  state.documents.unshift({
+    id: 'doc-' + Date.now(),
+    time: timeStr,
+    status: 'previa',
+    category,
+    title,
+    holder,
+    subtitle,
+    description,
+    protocol: 'ORD-2026-' + Math.floor(10000 + Math.random() * 90000)
+  });
+
+  saveState();
+  window.orionAuth?.saveDocument(state.documents[0]);
+  updateMetrics();
+  renderDocuments();
+  closeModal('modal-create');
+  switchTab('arquivos');
+  showToast('Prévia gerada com sucesso!');
+  e.target.reset();
+}
+
+function finalizeDoc(id) {
+  const doc = state.documents.find(d => d.id === id);
+  if (!doc) return;
+  showToast('A exportação gera um documento personalizado. Pagamentos e integrações ainda precisam ser configurados.');
+}
 
 function renameDoc(id) {
   const doc = state.documents.find(d => d.id === id);
@@ -268,7 +481,7 @@ function renameDoc(id) {
 function copyDocData(id) {
   const doc = state.documents.find(d => d.id === id);
   if (!doc) return;
-  const text = `${escapeHtml(doc.title)} | Titular: ${escapeHtml(doc.holder)} | Registro: ${escapeHtml(doc.cpf)} | Protocolo: ${escapeHtml(doc.protocol)}`;
+  const text = `${doc.title} | Titular: ${doc.holder} | Registro: ${doc.subtitle || ''} | Protocolo: ${doc.protocol}`;
   navigator.clipboard?.writeText(text);
   showToast('Dados copiados para a área de transferência!');
 }
@@ -278,29 +491,62 @@ function toggleDetails(id) {
   if (drawer) drawer.classList.toggle('open');
 }
 
-function downloadDocPdf(id){showToast('PDF final ainda não habilitado.');}
+function downloadDocPdf(id) {
+  const doc = state.documents.find(d => d.id === id);
+  if (!doc) return;
+  if (!window.jspdf?.jsPDF) { showToast('Biblioteca de PDF indisponível. Verifique sua conexão.'); return; }
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  pdf.setFillColor(6, 11, 25); pdf.rect(0, 0, pageWidth, 34, 'F');
+  pdf.setTextColor(56, 189, 248); pdf.setFont('helvetica', 'bold'); pdf.setFontSize(19);
+  pdf.text('ORIONDOCS', 18, 21);
+  pdf.setTextColor(255, 255, 255); pdf.setFontSize(9); pdf.setFont('helvetica', 'normal');
+  pdf.text('DOCUMENTO PERSONALIZADO', 18, 28);
+  pdf.setTextColor(20, 30, 48); pdf.setFont('helvetica', 'bold'); pdf.setFontSize(17);
+  pdf.text(doc.title, 18, 54, { maxWidth: pageWidth - 36 });
+  pdf.setDrawColor(37, 99, 235); pdf.line(18, 61, pageWidth - 18, 61);
+  pdf.setFont('helvetica', 'bold'); pdf.setFontSize(10); pdf.text('Nome / responsável', 18, 76);
+  pdf.setFont('helvetica', 'normal'); pdf.text(doc.holder || 'Não informado', 18, 84);
+  pdf.setFont('helvetica', 'bold'); pdf.text('Área / referência', 18, 99);
+  pdf.setFont('helvetica', 'normal'); pdf.text(doc.subtitle || 'Não informado', 18, 107);
+  pdf.setFont('helvetica', 'bold'); pdf.text('Informações adicionais', 18, 122);
+  pdf.setFont('helvetica', 'normal');
+  const lines = pdf.splitTextToSize(doc.description || 'Sem informações adicionais.', pageWidth - 36);
+  pdf.text(lines, 18, 130);
+  const y = Math.min(255, 145 + lines.length * 6);
+  pdf.setDrawColor(210, 220, 235); pdf.line(18, y, pageWidth - 18, y);
+  pdf.setTextColor(100, 116, 139); pdf.setFontSize(8);
+  pdf.text('Arquivo personalizado criado pelo usuário. Não é documento público, oficial ou certificação de terceiros.', 18, y + 8, { maxWidth: pageWidth - 36 });
+  pdf.text(`Gerado em ${new Date().toLocaleString('pt-BR')}`, 18, y + 15);
+  pdf.save(`${(doc.title || 'documento').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.pdf`);
+  showToast('PDF personalizado gerado.');
+}
 
 function openPreviewModal(id) {
   const doc = state.documents.find(d => d.id === id);
   if (!doc) return;
 
   document.getElementById('preview-watermark-badge').textContent =
-    doc.status === 'final' ? 'DOCUMENTO FINAL' : 'PRÉVIA ILUSTRATIVA';
+    'PRÉVIA • DOCUMENTO PERSONALIZADO';
   document.getElementById('preview-doc-time').textContent = doc.time;
   document.getElementById('preview-doc-module').textContent = doc.title;
-  document.getElementById('preview-doc-holder').textContent = `Titular: ${escapeHtml(doc.holder)}`;
-  document.getElementById('preview-doc-cpf').textContent = doc.cpf;
+  document.getElementById('preview-doc-holder').textContent = `Titular: ${doc.holder}`;
+  document.getElementById('preview-doc-reference').textContent = doc.subtitle || '';
+  const description = document.getElementById('preview-doc-description');
+  if (description) description.textContent = doc.description || '';
 
-  drawSimulatedQr(doc.protocol);
   openModal('modal-preview');
 }
 
-function drawSimulatedQr(seedText){const c=document.getElementById('qr-canvas');if(!c)return;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.fillStyle='#334155';x.font='10px sans-serif';x.textAlign='center';x.fillText('SEM QR CODE',c.width/2,c.height/2);}
 
 /* =========================================================
    CREDITS & SIGNATURE PAD
 ========================================================= */
-function addCredits(amount){closeModal('modal-recharge');showToast('Pagamento ainda não conectado; nenhum crédito foi cobrado.');}
+function addCredits() {
+  closeModal('modal-recharge');
+  showToast('Pagamentos ainda não estão conectados. Nenhum crédito foi cobrado ou adicionado.');
+}
 
 let isDrawing = false;
 function initSignaturePad() {
@@ -399,3 +645,5 @@ document.addEventListener('DOMContentLoaded', () => {
   renderDocuments();
   initSignaturePad();
 });
+
+  
